@@ -1016,10 +1016,12 @@ def _polydata_segments_to_paths(poly: pv.PolyData) -> list[np.ndarray]:
     return [path for path in paths if len(path) >= 2]
 
 
-def _smooth_path(path: np.ndarray) -> np.ndarray:
-    """Spline-smooth one ordered vortex path, following the approach in Vortex.py."""
+def _smooth_path(path: np.ndarray, *, closed: bool | None = None) -> np.ndarray:
+    """Smooth an ordered path, optionally closed up to a periodic translation."""
 
-    if len(path) < VORTEX_MIN_SMOOTH_POINTS:
+    if closed is None:
+        closed = np.array_equal(path[0], path[-1]) if len(path) else False
+    if len(path) < (4 if closed else VORTEX_MIN_SMOOTH_POINTS):
         return path
 
     x = np.arange(len(path), dtype=float)
@@ -1030,6 +1032,21 @@ def _smooth_path(path: np.ndarray) -> np.ndarray:
         else float(VORTEX_SPLINE_SMOOTHING)
     )
     k = min(3, len(path) - 1)
+    if closed:
+        # A loop winding around a periodic box has a net displacement in
+        # unwrapped coordinates. Its deviation from that linear drift is periodic.
+        drift = (path[-1] - path[0]) / x[-1]
+        offsets = path - x[:, None] * drift
+        offsets[-1] = offsets[0]
+        result = np.empty((len(x_fine), 3))
+        for axis, values in enumerate(offsets.T):
+            # Limit smoothing on small loops so they cannot collapse to a point.
+            budget = min(smoothing, 0.01 * len(x) * np.var(values[:-1]))
+            spline = splrep(x, values, s=budget, k=k, per=True)
+            result[:, axis] = splev(x_fine, spline)
+        result[-1] = result[0]
+        return result + x_fine[:, None] * drift
+
     splines = [splrep(x, path[:, axis], s=smoothing, k=k) for axis in range(3)]
     return np.array([splev(x_fine, spline) for spline in splines]).T
 
@@ -1046,12 +1063,15 @@ def smooth_vortex_polydata(poly: pv.PolyData) -> pv.PolyData:
     lines: list[int] = []
 
     for path in paths:
+        closed = np.array_equal(path[0], path[-1])
         smooth_path = _smooth_path(path) if SMOOTH_VORTEX_LINES else path
         if len(smooth_path) < 2:
             continue
         start = len(points)
-        points.extend(smooth_path)
-        lines.extend([len(smooth_path), *range(start, start + len(smooth_path))])
+        points.extend(smooth_path[:-1] if closed else smooth_path)
+        lines.extend([len(smooth_path), *range(start, len(points))])
+        if closed:
+            lines.append(start)
 
     if points:
         out.points = np.asarray(points)
